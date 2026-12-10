@@ -48,5 +48,34 @@ ucr2026_Unet/
 ├── ucr_lib.so                  # Thư viện giao tiếp với môi trường giả lập Unity UCR 2026
 ├── roi_preview.png             # Ảnh minh họa trực quan vùng ROI và mask dự đoán trong Unity
 ├── Dockerfile                  # Cấu hình đóng gói môi trường chạy tự động cho hệ thống chấm thi
-├── .dockerignore
-└── .gitignore
+└── .dockerignore
+
+```
+
+---
+
+## Hướng dẫn cài đặt & Chạy với Docker
+
+### Yêu cầu hệ thống
+* Đã cài đặt [Git](https://git-scm.com/) và [Docker](https://www.docker.com/).
+* Môi trường giả lập **UIT Car Racing 2026 (Unity Simulator)** đang mở hoặc sẵn sàng kết nối.
+
+### Các bước thực hiện
+
+**1. Clone repository về máy và di chuyển vào thư mục dự án**
+```bash
+git clone https://github.com/lamlilac123/ucr2026_Unet.git
+cd ucr2026_Unet
+```
+
+**2. Build Docker image**
+```bash
+docker build -t ucr2026-unet .
+```
+
+**3. Khởi chạy container**
+Sử dụng cờ `--network host` (trên Linux/WSL2) để container giao tiếp trực tiếp với cổng kết nối của Unity Simulator trên máy host:
+```bash
+docker run --rm --network host ucr2026-unet
+```
+*(Lưu ý: Nếu chạy trên Windows/macOS không hỗ trợ `--network host`, hãy mở cổng tương ứng bằng cờ `-p <port>:<port>` theo cấu hình trong `ucr_main.py` hoặc kết nối qua `host.docker.internal`).*
