@@ -16,7 +16,7 @@ class FastLaneDriver:
 
     def __init__(
         self,
-        onnx_path: str = "best_unet_mobilenetv3_320x96.onnx",
+        onnx_path: str = "model_weights/best_unet_mobilenetv3_320x96.onnx",
         input_width: int = 320,
         input_height: int = 96,
         crop_y: int | None = None,

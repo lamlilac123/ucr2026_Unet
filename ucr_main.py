@@ -28,7 +28,7 @@ def main():
     print("[UCR 2026] Starting system...")
 
     driver = FastLaneDriver(
-        onnx_path="best_unet_mobilenetv3_320x96.onnx",
+        onnx_path="model_weights/best_unet_mobilenetv3_320x96.onnx",
         crop_y=None,  # None = lấy 96px dưới cùng (320x96). Đổi số nguyên (vd: 80) nếu lúc train cắt cao hơn
         roi_points=MY_ROI_4_POINTS,
         num_threads=4,
