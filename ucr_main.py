@@ -32,10 +32,10 @@ def main():
         crop_y=None,  # None = lấy 96px dưới cùng (320x96). Đổi số nguyên (vd: 80) nếu lúc train cắt cao hơn
         roi_points=MY_ROI_4_POINTS,
         num_threads=4,
-        K_speed=1.2,
-        K_angle=1.8,
+        K_speed=1.25,
+        K_angle=1.68,
         Kd=0.0,
-        max_angle=21.0,
+        max_angle=17.0,
         max_speed=26.0,
         steer_gamma=1.3,
         weight_mode="top_down",
