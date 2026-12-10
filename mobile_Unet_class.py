@@ -1,18 +1,19 @@
 import time
+
 import cv2
 import numpy as np
 import onnxruntime as ort
 
 
 class FastLaneDriver:
-    """
-    Pipeline suy luận ONNX:
-      - Tự động crop khung hình về (320w, 96h) trước khi infer & render debug.
-      - weight_mode: "none" | "bottom_up" | "top_down"
-      - render_debug: Zero-overhead inference.
-    """
+    """Giữ làn bằng U-Net ONNX: ảnh -> mask đường -> (speed, angle)."""
 
-    VALID_WEIGHT_MODES = ("none", "bottom_up", "top_down")
+    WEIGHT_MODES = ("none", "bottom_up", "top_down")
+    LANE_BIAS_PX = 14.0  # (+) lệch phải, (-) lệch trái
+
+    # Diện tích đường trong ROI -> hệ số tốc độ (thấp: cua gắt/ngã rẽ, cao: đường thẳng)
+    AREA_XP = [0.68, 0.71, 0.75, 0.80, 0.87]
+    AREA_FP = [0.00, 0.20, 0.37, 0.68, 0.75]
 
     def __init__(
         self,
@@ -49,48 +50,40 @@ class FastLaneDriver:
         self.roi_top = roi_top_row
         self.roi_h = self.H - self.roi_top
 
-        # 1. Cấu hình ONNX Runtime tối ưu CPU
-        sess_options = ort.SessionOptions()
-        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        sess_options.intra_op_num_threads = num_threads
-        sess_options.inter_op_num_threads = 1
-        sess_options.enable_cpu_mem_arena = True
-        sess_options.enable_mem_pattern = True
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.intra_op_num_threads = num_threads
+        opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = True
+        opts.enable_mem_pattern = True
 
         self.session = ort.InferenceSession(
-            onnx_path,
-            sess_options=sess_options,
-            providers=["CPUExecutionProvider"],
+            onnx_path, sess_options=opts, providers=["CPUExecutionProvider"]
         )
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
-        # 2. Pre-compute hệ số Normalize ImageNet
+        # Normalize ImageNet gộp thành x * alpha + beta (ảnh 0-255)
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
         self.alpha = (1.0 / (255.0 * std)).reshape(1, 1, 3)
         self.beta = (-mean / std).reshape(1, 1, 3)
-
-        # 3. Cấp phát trước buffer đầu vào (1, 3, H, W)
         self.input_buffer = np.empty((1, 3, self.H, self.W), dtype=np.float32)
 
-        # 4. Pre-compute trọng số hàng theo weight_mode
         self.x_indices = np.arange(self.W, dtype=np.float32)
         self.weight_mode = weight_mode
         self.row_weights = self._build_row_weights(weight_mode)
 
-        # 5. Pre-compute đa giác 4 điểm ROI (tính động theo roi_points được truyền vào)
         if roi_points is None:
             roi_points = [(85, 25), (235, 25), (235, 95), (85, 95)]
         self.roi_polygon = np.array(roi_points, dtype=np.int32)
         self.roi_poly_mask = np.zeros((self.H, self.W), dtype=np.uint8)
         cv2.fillPoly(self.roi_poly_mask, [self.roi_polygon], 1)
-
         self.max_roi_area = int(np.count_nonzero(self.roi_poly_mask))
         assert self.max_roi_area > 0, "Vùng 4 điểm ROI có diện tích bằng 0!"
 
-        # Biến trạng thái PD & cache debug
+        # Trạng thái PD và cache cho debug
         self.last_mask = np.zeros((self.H, self.W), dtype=np.uint8)
         self.last_offset_px = 0.0
         self.last_offset_norm = 0.0
@@ -100,43 +93,31 @@ class FastLaneDriver:
         self.last_valid = False
         self.last_time = time.perf_counter()
 
-        # Warm-up 5 lần
+        # Warm-up rồi reset trạng thái
         dummy = np.zeros((self.H, self.W, 3), dtype=np.uint8)
         for _ in range(5):
             self.compute_control(dummy)
-        # Reset trạng thái sau warm-up
         self.last_angle = 0.0
         self.last_offset_norm = 0.0
         self.last_d_error = 0.0
         self.last_time = time.perf_counter()
 
     def _build_row_weights(self, mode: str) -> np.ndarray:
-        if mode not in self.VALID_WEIGHT_MODES:
-            raise ValueError(f"weight_mode phải thuộc {self.VALID_WEIGHT_MODES}, nhận được: {mode}")
+        if mode not in self.WEIGHT_MODES:
+            raise ValueError(f"weight_mode phải thuộc {self.WEIGHT_MODES}, nhận được: {mode}")
         w_min, w_max = self.weight_range
         if mode == "none":
             return np.ones(self.roi_h, dtype=np.float32)
-        elif mode == "bottom_up":
+        if mode == "bottom_up":
             return np.linspace(w_min, w_max, self.roi_h, dtype=np.float32)
-        else:  # "top_down"
-            return np.linspace(w_max, w_min, self.roi_h, dtype=np.float32)
-
-    def set_weight_mode(self, mode: str):
-        """Cho phép đổi chế độ trọng số trực tiếp lúc đang chạy."""
-        self.weight_mode = mode
-        self.row_weights = self._build_row_weights(mode)
+        return np.linspace(w_max, w_min, self.roi_h, dtype=np.float32)
 
     def _crop_to_input(self, frame_bgr: np.ndarray) -> np.ndarray:
-        """
-        Cắt khung hình về đúng (320w, 96h) không làm méo tỷ lệ:
-        - Nếu chiều ngang != 320, thu phóng giữ nguyên tỷ lệ về ngang 320 trước.
-        - Sau đó cắt dải cao 96px tại vị trí crop_y (mặc định là 96px dưới cùng).
-        """
+        """Resize về ngang 320 (giữ tỷ lệ), rồi cắt dải cao 96px (mặc định lấy phần dưới cùng)."""
         h, w = frame_bgr.shape[:2]
         if w != self.W:
-            new_h = max(self.H, int(round(h * (self.W / w))))
-            frame_bgr = cv2.resize(frame_bgr, (self.W, new_h), interpolation=cv2.INTER_LINEAR)
-            h = new_h
+            h = max(self.H, int(round(h * (self.W / w))))
+            frame_bgr = cv2.resize(frame_bgr, (self.W, h), interpolation=cv2.INTER_LINEAR)
 
         if h <= self.H:
             return cv2.resize(frame_bgr, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
@@ -145,9 +126,7 @@ class FastLaneDriver:
         return frame_bgr[y1 : y1 + self.H, : self.W]
 
     def _infer_mask(self, frame_bgr: np.ndarray) -> np.ndarray:
-        cropped = self._crop_to_input(frame_bgr)
-
-        rgb = cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
+        rgb = cv2.cvtColor(self._crop_to_input(frame_bgr), cv2.COLOR_BGR2RGB)
         norm = rgb.astype(np.float32) * self.alpha + self.beta
         self.input_buffer[0] = norm.transpose(2, 0, 1)
 
@@ -155,6 +134,7 @@ class FastLaneDriver:
         return (logits[0, 1] > logits[0, 0]).astype(np.uint8)
 
     def _extract_features(self, mask: np.ndarray) -> tuple[float, float, bool]:
+        """Trả về (offset_px, area_norm, valid)."""
         roi_area_px = int(np.count_nonzero(mask & self.roi_poly_mask))
         area_norm = min(1.0, roi_area_px / self.max_roi_area)
 
@@ -171,9 +151,7 @@ class FastLaneDriver:
         valid_weights = self.row_weights[valid_rows]
 
         weighted_center_x = float(np.sum(row_centers_x * valid_weights) / np.sum(valid_weights))
-        LANE_BIAS_PX = 14.0  # Dương (+): lệch phải | Âm (-): lệch trái
-        offset_px = (weighted_center_x - self.half_W) + LANE_BIAS_PX
-
+        offset_px = (weighted_center_x - self.half_W) + self.LANE_BIAS_PX
         return offset_px, area_norm, True
 
     def compute_control(self, frame_bgr: np.ndarray) -> tuple[float, float]:
@@ -187,6 +165,7 @@ class FastLaneDriver:
         if valid:
             raw_offset_norm = float(np.clip(offset_px / self.half_W, -1.0, 1.0))
 
+            # Giới hạn tốc độ thay đổi của offset
             delta = np.clip(raw_offset_norm - self.last_offset_norm, -0.12, 0.12)
             offset_norm = self.last_offset_norm + delta
 
@@ -198,26 +177,16 @@ class FastLaneDriver:
             steer_cmd = self.K_angle * p_term + self.Kd * d_error
             angle = float(np.clip(steer_cmd * self.max_angle, -self.max_angle, self.max_angle))
 
-            # 1. Tốc độ giới hạn theo độ lệch offset (đường đỏ)
+            # Tốc độ theo độ lệch: offset > 8px bắt đầu giảm, 55px về min_speed
             red_len = abs(offset_px)
-            red_min = 8.0    # Đường đỏ dài quá 8px là bắt đầu hạ speed_now
-            red_max = 55.0   # Ép về min_speed sớm hơn một chút
+            brake_ratio = float(np.clip((red_len - 8.0) / (55.0 - 8.0), 0.0, 1.0))
+            speed_by_offset = self.max_speed - (self.max_speed - self.min_speed) * (brake_ratio ** 0.7)
 
-            brake_ratio = float(np.clip((red_len - red_min) / (red_max - red_min), 0.0, 1.0))
-            target_speed_offset = self.max_speed - (self.max_speed - self.min_speed) * (brake_ratio ** 0.7)
+            # Tốc độ theo diện tích đường trong ROI
+            area_factor = float(np.interp(area_norm, self.AREA_XP, self.AREA_FP))
+            speed_by_area = self.min_speed + (self.max_speed - self.min_speed) * area_factor
 
-            # 2. Tốc độ giới hạn theo diện tích mặt đường trong ROI (area_norm)
-            # <= 33%: về min_speed trước khi chạm mốc 30%-25% (ngã rẽ 2 đường)
-            # 55%: cua gắt -> giảm mạnh (25% dải tốc độ)
-            # 62% - 73%: cua vừa -> giảm nhẹ (65% -> 85% dải tốc độ)
-            # >= 82%: đường thẳng -> tối đa (100% dải tốc độ)
-            area_xp = [0.68, 0.71, 0.75, 0.80, 0.87]
-            area_fp = [0.00, 0.2, 0.37, 0.68, 0.75]
-            area_factor = float(np.interp(area_norm, area_xp, area_fp))
-            target_speed_area = self.min_speed + (self.max_speed - self.min_speed) * area_factor
-
-            # Lấy mức tốc độ thấp hơn để phòng ngừa cả cua gắt (offset lớn) lẫn ngã rẽ (diện tích tụt)
-            raw_speed = min(target_speed_offset, target_speed_area) * min(1.0, self.K_speed)
+            raw_speed = min(speed_by_offset, speed_by_area) * min(1.0, self.K_speed)
             speed = float(np.clip(raw_speed, self.min_speed, self.max_speed))
 
             self.last_offset_norm = offset_norm
@@ -275,10 +244,9 @@ class FastLaneDriver:
         status_str = "OK" if valid else "LOST"
         status_color = (0, 255, 0) if valid else (0, 0, 255)
 
-        hud_line1 = f"[{status_str}] W:{self.weight_mode} | Off:{offset_px:+5.1f}px | Area:{area_norm*100:4.1f}%"
-        hud_line2 = f"Speed: {send_speed:5.1f} | Angle: {send_angle:+5.2f} deg"
-
-        cv2.putText(vis_large, hud_line1, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, status_color, 2)
-        cv2.putText(vis_large, hud_line2, (10, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2)
+        hud1 = f"[{status_str}] W:{self.weight_mode} | Off:{offset_px:+5.1f}px | Area:{area_norm*100:4.1f}%"
+        hud2 = f"Speed: {send_speed:5.1f} | Angle: {send_angle:+5.2f} deg"
+        cv2.putText(vis_large, hud1, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, status_color, 2)
+        cv2.putText(vis_large, hud2, (10, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2)
 
         return vis_large
