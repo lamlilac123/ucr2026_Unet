@@ -1,0 +1,21 @@
+services:
+  dev:
+    build: .
+    container_name: ucr2026_sematic_dev
+    network_mode: host
+    ports:
+      - "11000:11000"
+    environment:
+      - DISPLAY=${DISPLAY}
+    volumes:
+      - .:/workspace
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
+    tty: true
+    stdin_open: true
